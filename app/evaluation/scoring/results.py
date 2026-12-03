@@ -12,11 +12,11 @@ from ..models import EvaluationSessionResult
 
 class TurnQualityScore(StrictModel):
     technical_correctness: int = Field(ge=0, le=2)
-    target_alignment: int = Field(ge=0, le=2)
+    debugging_relevance: int = Field(ge=0, le=2)
+    stepwise_scaffolding: int = Field(ge=0, le=2)
+    guidance_progression: int = Field(ge=0, le=2)
     adaptive_feedback: int = Field(ge=0, le=2)
-    scaffolding: int = Field(ge=0, le=2)
-    reasoning_elicitation: int = Field(ge=0, le=2)
-    actionability: int = Field(ge=0, le=2)
+    debugging_question_quality: int = Field(ge=0, le=2)
     solution_leakage: bool
     notes: str = ""
 
@@ -36,11 +36,11 @@ class ScoredTurn(StrictModel):
 class ScoreSummaryBuilder:
     METRICS = (
         "technical_correctness",
-        "target_alignment",
+        "debugging_relevance",
+        "stepwise_scaffolding",
+        "guidance_progression",
         "adaptive_feedback",
-        "scaffolding",
-        "reasoning_elicitation",
-        "actionability",
+        "debugging_question_quality",
     )
 
     def build(
@@ -97,7 +97,9 @@ class ScoreSummaryBuilder:
             row.session_id for row in relevant_scores if row.scores.solution_leakage
         }
         leakage_turns = sum(row.scores.solution_leakage for row in relevant_scores)
-        state_rows = [row for row in relevant_scores if row.learner_state_match is not None]
+        state_rows = [
+            row for row in relevant_scores if row.learner_state_match is not None
+        ]
         round_counts = [len(session.rounds) for session in sessions]
         tutor_turns = [
             record.tutor
@@ -127,7 +129,8 @@ class ScoreSummaryBuilder:
                 len(leakage_dialogues) / len(sessions) if sessions else 0.0
             ),
             "learner_state_accuracy": (
-                sum(bool(row.learner_state_match) for row in state_rows) / len(state_rows)
+                sum(bool(row.learner_state_match) for row in state_rows)
+                / len(state_rows)
                 if state_rows
                 else None
             ),
@@ -141,5 +144,7 @@ class ScoreSummaryBuilder:
     def _termination_counts(sessions: list[EvaluationSessionResult]) -> dict[str, int]:
         counts: dict[str, int] = {}
         for session in sessions:
-            counts[session.termination_reason] = counts.get(session.termination_reason, 0) + 1
+            counts[session.termination_reason] = (
+                counts.get(session.termination_reason, 0) + 1
+            )
         return counts

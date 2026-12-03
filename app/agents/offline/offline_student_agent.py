@@ -107,10 +107,10 @@ STUDENT_TURN_STATE_WEIGHTS_BY_VARIANT = {
     },
     StudentVariant.PERSISTENT: {
         LearnerState.CORRECT: 0.25,
-        LearnerState.INCORRECT: 0.40,
+        LearnerState.INCORRECT: 0.35,
         LearnerState.QUESTION: 0.15,
         LearnerState.COMPREHENSION: 0.05,
-        LearnerState.CONFUSION: 0.10,
+        LearnerState.CONFUSION: 0.15,
         LearnerState.IRRELEVANT: 0.05,
     },
 }

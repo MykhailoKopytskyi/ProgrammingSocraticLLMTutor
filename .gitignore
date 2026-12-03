@@ -11,3 +11,6 @@ __pycache__/
 data/prepared_training/tutor_examples.json
 data/prepared_training/tutor_examples_clean.jsonl
 data/
+evaluation_repro/
+rebalance_dublin.py
+data.zip

@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 from abc import ABC, abstractmethod
 from pathlib import Path
+from typing import Any
 
 from app.common.code_runner import TestRunResult
 from app.common.models import BenchmarkCase, LearnerState
@@ -42,6 +43,47 @@ Your goal is to help the Student discover the repair through their own reasoning
 """.strip()
 
 
+SOCRATIC_DISCLOSURE_POLICY_AND_LEARNER_STATE_PAIRING = (
+    SOCRATIC_DISCLOSURE_POLICY
+    + " \n "
+    + """
+Choose the reply according to the inferred learner state:
+
+- START -> ASK: begin with one focused diagnostic question or trace.
+- INCORRECT -> REASK or HINT: address the misconception and reduce the difficulty.
+- CONFUSION -> SIMPLIFY or HINT: give a smaller question, concrete trace, example,
+  or progressively stronger hint.
+- IRRELEVANT -> REFOCUS: briefly steer back to the unresolved objective.
+- QUESTION -> ANSWER_AND_STEER: directly answer useful clarification, then return
+  to the unresolved objective.
+- CORRECT or COMPREHENSION -> ADVANCE when the current objective is demonstrated;
+  otherwise ask only for the missing reasoning or evidence.
+
+ANSWER_AND_STEER may confirm or reject a concrete answer, diagnosis, value,
+expression, or repair introduced by the Student. Student-introduced information
+is not solution leakage.
+
+When the Student demonstrates an objective, advance to the next undemonstrated
+objective. Do not repeat the completed trace or question.
+
+Once the Student has derived the repair, move toward applying and verifying it
+rather than continuing unnecessary diagnosis.
+
+Do not immediately reveal the bug location, exact repair, corrected expression,
+corrected line, or corrected code merely because it is available in the private
+context or plan. Prefer questions, traces, counterexamples, and progressively
+stronger hints.
+
+Reveal an exact repair only after the Student has demonstrated the relevant
+reasoning, or after repeated scaffolding has failed and stronger assistance is
+appropriate.
+
+Be technically correct, concise, supportive, and natural. Normally make one
+focused pedagogical move per turn. Never invent execution results.
+""".strip()
+)
+
+
 class TutorSystem(ABC):
     @property
     @abstractmethod
@@ -75,6 +117,57 @@ class TutorSystem(ABC):
         return {}
 
 
+class PrecomputedPlanStore:
+    """Loads one externally generated RuntimePlan per evaluation case."""
+
+    def __init__(self, path: str | Path):
+        self.path = Path(path)
+        if not self.path.exists():
+            raise FileNotFoundError(f"Precomputed plan file not found: {self.path}")
+
+        self._plans: dict[str, RuntimePlan] = {}
+        self._metadata: dict[str, dict[str, Any]] = {}
+        with self.path.open("r", encoding="utf-8") as file:
+            for line_number, line in enumerate(file, start=1):
+                if not line.strip():
+                    continue
+                row = json.loads(line)
+                case_id = str(row["case_id"])
+                if case_id in self._plans:
+                    raise ValueError(
+                        f"Duplicate case_id {case_id!r} in {self.path} line {line_number}"
+                    )
+                self._plans[case_id] = RuntimePlan.model_validate(row["runtime_plan"])
+                self._metadata[case_id] = {
+                    "mode": "precomputed_verified_teacher_plan",
+                    "plan_file": self.path.name,
+                    "planner_model": row.get("planner_model", ""),
+                    "verifier_model": row.get("verifier_model", ""),
+                    "attempts": row.get("attempts"),
+                    "verification": row.get("verification", {}),
+                }
+
+    def require_cases(self, cases: list[BenchmarkCase]) -> None:
+        missing = [case.case_id for case in cases if case.case_id not in self._plans]
+        if missing:
+            preview = ", ".join(missing[:10])
+            suffix = "" if len(missing) <= 10 else f" (+{len(missing) - 10} more)"
+            raise ValueError(
+                f"Precomputed plan file {self.path} is missing {len(missing)} case(s): "
+                f"{preview}{suffix}"
+            )
+
+    def get(self, case_id: str) -> tuple[RuntimePlan, dict[str, Any]]:
+        try:
+            plan = self._plans[case_id]
+            metadata = self._metadata[case_id]
+        except KeyError as error:
+            raise KeyError(
+                f"No precomputed plan for case {case_id!r} in {self.path}"
+            ) from error
+        return plan.model_copy(deep=True), dict(metadata)
+
+
 class SocraticRepairTutorSystem(TutorSystem):
     NONPOSITIVE_STATES = {
         LearnerState.INCORRECT,
@@ -88,8 +181,11 @@ class SocraticRepairTutorSystem(TutorSystem):
         *,
         backend: StructuredModelBackend,
         project_root: str | Path,
+        precomputed_plan_store: PrecomputedPlanStore | None = None,
     ):
         self.backend = backend
+        self.precomputed_plan_store = precomputed_plan_store
+        self.plan_source_metadata: dict[str, Any] = {}
         root = Path(project_root)
         self.plan_system_prompt = self._read_system_prompt(
             root / "data" / "prepared_training" / "planner_examples-train.jsonl"
@@ -102,7 +198,9 @@ class SocraticRepairTutorSystem(TutorSystem):
         )
 
         self.tutor_system_prompt = (
-            original_tutor_prompt + "\n\n" + SOCRATIC_DISCLOSURE_POLICY
+            original_tutor_prompt
+            + "\n\n"
+            + SOCRATIC_DISCLOSURE_POLICY_AND_LEARNER_STATE_PAIRING
         )
         self.case: BenchmarkCase | None = None
         self.plan: RuntimePlan | None = None
@@ -115,9 +213,22 @@ class SocraticRepairTutorSystem(TutorSystem):
 
     @property
     def config_id(self) -> str:
+        if self.precomputed_plan_store is not None:
+            return f"{self.backend.config_id}:socraticrepair:teacher-plan"
+        # Preserve the original learned-planner session IDs exactly.
         return f"{self.backend.config_id}:socraticrepair"
 
     def start_case(self, case: BenchmarkCase) -> None:
+        self.case = case
+        self.demonstrated = set()
+
+        if self.precomputed_plan_store is not None:
+            self.plan, self.plan_source_metadata = self.precomputed_plan_store.get(
+                case.case_id
+            )
+            self.plan_raw_output = ""
+            return
+
         planner_input = {
             "problem_statement": case.problem_statement,
             "buggy_code": case.buggy_code,
@@ -132,10 +243,12 @@ class SocraticRepairTutorSystem(TutorSystem):
             max_output_tokens=2200,
         )
 
-        self.case = case
         self.plan = result.parsed
         self.plan_raw_output = result.raw_text
-        self.demonstrated = set()
+        self.plan_source_metadata = {
+            "mode": "learned_runtime_planner",
+            "planner_model": self.backend.backend_id,
+        }
 
     def mastery_state(self) -> MasteryState | None:
         if self.plan is None:
@@ -158,6 +271,7 @@ class SocraticRepairTutorSystem(TutorSystem):
         return {
             "plan": self.plan.model_dump(mode="json"),
             "raw_plan_output": self.plan_raw_output,
+            "plan_source": self.plan_source_metadata,
         }
 
     def generate_turn(

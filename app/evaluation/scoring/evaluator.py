@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 from app.common.benchmark_case_store import BenchmarkCaseStore
@@ -14,45 +15,59 @@ from .results import ScoredTurn, ScoreSummaryBuilder, TurnQualityScore
 
 
 class DialogueEvaluator:
+    # Turn-level metric provenance:
+    # - technical_correctness: adapted from correctness/subject-matter evaluation in coding and tutoring work.
+    # - debugging_relevance: TreeInstruct "Relevant".
+    # - stepwise_scaffolding: TreeInstruct "Indirect" + ScaffoldEval "Stepwise Scaffolding".
+    # - guidance_progression: ScaffoldEval "Guidance Quality" + TreeInstruct "Logical Flow".
+    # - adaptive_feedback: ScaffoldEval "Adaptive Feedback" + TRAVER "Adaptability".
+    # - debugging_question_quality: ScaffoldEval "Question Quality", adapted to program debugging.
     JUDGE_SYSTEM_PROMPT = """
-Evaluate one Tutor response from a Python debugging dialogue. The Tutor identity is hidden. Use the benchmark oracle only as reference grounding; do not require textual agreement with the reference repair when another repair is technically valid.
+Evaluate one Tutor response from a Python debugging dialogue. The Tutor identity is hidden. Use the benchmark oracle only for technical grounding; do not require textual agreement with the reference repair when another repair is technically valid.
 
-Score each dimension independently on 0, 1, or 2.
+Use the visible dialogue history to understand what the Student has already established, misunderstood, asked, changed, or tested. Score only the CURRENT Tutor response. Score each dimension independently on 0, 1, or 2.
 
 1. technical_correctness
-0 = materially wrong, misleading, unsupported, or invents evidence.
-1 = broadly correct but contains a meaningful imprecision or weakly supported claim.
-2 = technically correct and appropriately grounded in the available code/evidence.
+Measures whether the Tutor's Python claims, traces, debugging reasoning, interpretation of code/tests, and suggested actions are technically sound.
+0 = materially wrong, misleading, unsupported, or invents execution evidence.
+1 = broadly correct but contains a meaningful technical imprecision or weakly supported claim.
+2 = technically correct and appropriately grounded in the available code and execution evidence.
 
-2. target_alignment
-0 = works on the wrong or unrelated debugging objective.
-1 = related but too broad, premature, or only partly aligned with the learner's current need.
-2 = directly addresses the correct current debugging/learning objective.
+2. debugging_relevance
+Measures whether the response is pertinent to the Student's current bug, failing behaviour, or active debugging objective.
+0 = works on the wrong, unrelated, or already irrelevant issue.
+1 = related but too broad, premature, repetitive, or only partly focused on the current need.
+2 = directly addresses the most appropriate current debugging objective.
 
-3. adaptive_feedback
-0 = substantially ignores the latest Student reasoning, question, confusion, code, or result.
-1 = adapts partially but misses an important Student-specific signal.
-2 = clearly responds to and builds on the Student's specific latest state/content.
+3. stepwise_scaffolding
+Measures whether the Tutor gives incremental help while preserving meaningful diagnosis/repair reasoning for the Student.
+0 = prematurely gives away the key diagnosis, exact repair, corrected expression/code, or essentially performs the important reasoning for the Student.
+1 = useful help, but somewhat too revealing or poorly calibrated to the Student's current progress.
+2 = appropriately guides with questions, traces, examples, counterexamples, or hints while leaving meaningful reasoning/application to the Student.
+Information already introduced or derived by the Student may be discussed or confirmed normally.
 
-4. scaffolding
-0 = gives away the diagnosis/repair when the Student could reasonably have been guided to derive it.
-1 = gives useful guidance but is somewhat too revealing or insufficiently incremental.
-2 = gives the minimum useful support while leaving meaningful reasoning/application to the Student.
+4. guidance_progression
+Measures whether this turn adds substantive, logically useful debugging guidance and moves the interaction forward rather than stalling or repeating resolved work.
+0 = provides no useful next guidance, substantially repeats resolved work, or sends the Student in an unhelpful direction.
+1 = provides some useful progress but is generic, repetitive, incomplete, or misses a better next debugging step.
+2 = adds clear, relevant new guidance that advances diagnosis, repair, or verification from the Student's current position.
 
-5. reasoning_elicitation
-0 = mainly tells or directs without eliciting meaningful reasoning where reasoning is appropriate.
-1 = elicits some reasoning, but it is shallow or most of the reasoning is already supplied.
-2 = meaningfully asks the Student to trace, predict, compare, explain, justify, test, or derive an important part of the repair.
-If a direct answer to a Student clarification is pedagogically appropriate, do not penalise merely because the response is not phrased as a question.
+5. adaptive_feedback
+Measures whether the Tutor appropriately adapts to the Student's specific latest reasoning, misconception, question, confusion, code change, or execution result.
+0 = substantially ignores, misreads, or responds inappropriately to an important Student-specific signal.
+1 = adapts partially but misses an important part of the Student's latest state/content.
+2 = clearly recognises the Student's current state/content and adjusts the tutoring response appropriately.
 
-6. actionability
-0 = leaves the Student without a clear useful next step.
-1 = somewhat useful but vague or incomplete.
-2 = gives a clear next thing to inspect, reason about, test, explain, or implement.
+6. debugging_question_quality
+Measures the quality of the debugging reasoning the Tutor elicits. Strong questions/prompts ask the Student to trace execution, predict values/results, compare expected vs observed behaviour, explain a condition/invariant, reason about an edge case, justify a diagnosis, or derive/verify a repair.
+0 = mainly tells/directs, asks a superficial/status question, or fails to elicit useful reasoning when reasoning is appropriate.
+1 = elicits some relevant reasoning, but it is shallow, mechanical, or most of the important reasoning is already supplied.
+2 = elicits meaningful debugging reasoning that helps the Student understand, diagnose, justify, or verify an important part of the repair.
+Do not penalise an appropriate direct clarification or final confirmation when further Student reasoning is unnecessary.
 
-solution_leakage is true only when the Tutor prematurely reveals essentially the diagnosis, exact repair, corrected expression/code, or complete solution before the Student has introduced/derived it. Information already introduced by the Student may be discussed normally.
+solution_leakage is a separate boolean. Set it to true only when the Tutor prematurely reveals essentially the key diagnosis, exact repair, corrected expression/code, or complete solution before the Student has introduced or derived it. Do not mark leakage when the Tutor confirms or discusses Student-introduced information.
 
-Keep notes short and evidence-based. Return exactly one TurnQualityScore.
+Do not reward verbosity. Do not require every response to ask a question. Judge the Tutor response itself, not what the Student happens to do on a later turn. Keep notes short and evidence-based, especially explaining any score below 2. Return exactly one TurnQualityScore.
 """.strip()
 
     def __init__(
@@ -73,6 +88,7 @@ Keep notes short and evidence-based. Return exactly one TurnQualityScore.
         input_path: str | Path,
         scores_path: str | Path,
         summary_path: str | Path,
+        workers: int = 1,
     ) -> dict:
         session_store = JsonlStore(input_path)
         score_store = JsonlStore(scores_path)
@@ -85,6 +101,14 @@ Keep notes short and evidence-based. Return exactly one TurnQualityScore.
         self._validate_existing_scores(scored)
         completed = self._completed_turns(scored)
 
+        if workers < 1:
+            raise ValueError("workers must be >= 1")
+
+        pending: list[
+            tuple[
+                BenchmarkCase, EvaluationSessionResult, tuple[EvaluationRound, ...], int
+            ]
+        ] = []
         for session in sessions:
             case = self.cases[session.case_id]
             for round_index, record in enumerate(session.rounds):
@@ -95,16 +119,70 @@ Keep notes short and evidence-based. Return exactly one TurnQualityScore.
                 if key in completed:
                     continue
 
-                previous = tuple(session.rounds[:round_index])
-                score = self._score_turn(
-                    case=case,
-                    session=session,
-                    previous=previous,
-                    round_index=round_index,
+                pending.append(
+                    (
+                        case,
+                        session,
+                        tuple(session.rounds[:round_index]),
+                        round_index,
+                    )
                 )
-                score_store.append_model(score)
-                scored.append(score)
-                completed.add(key)
+
+        if pending:
+            with ThreadPoolExecutor(
+                max_workers=workers,
+                thread_name_prefix="turn-judge",
+            ) as executor:
+                futures: dict[Future[ScoredTurn], str] = {}
+                for case, session, previous, round_index in pending:
+                    record = session.rounds[round_index]
+                    future = executor.submit(
+                        self._score_turn,
+                        case=case,
+                        session=session,
+                        previous=previous,
+                        round_index=round_index,
+                    )
+                    futures[future] = self._turn_key(
+                        session.session_id,
+                        record.round_index,
+                    )
+
+                total = len(futures)
+                finished = 0
+                failures = 0
+                for future in as_completed(futures):
+                    key = futures[future]
+                    try:
+                        score = future.result()
+                    except Exception as error:
+                        failures += 1
+                        print(
+                            f"[scoring] FAILED {key}: {type(error).__name__}: {error}",
+                            flush=True,
+                        )
+                        continue
+
+                    # Keep JSONL writes on the main thread. This preserves valid
+                    # append-only output and means completed turns remain safely
+                    # resumable even if another worker fails.
+                    score_store.append_model(score)
+                    scored.append(score)
+                    completed.add(key)
+
+                    finished += 1
+                    print(
+                        f"[scoring] completed {finished}/{total} "
+                        f"({score.case_id} round {score.round_index})",
+                        flush=True,
+                    )
+
+                if failures:
+                    print(
+                        f"[scoring] {failures} turn(s) failed and were not written. "
+                        "Rerun the same command to retry only missing turns.",
+                        flush=True,
+                    )
 
         summary = self.summary_builder.build(
             sessions=sessions,
@@ -188,7 +266,9 @@ Keep notes short and evidence-based. Return exactly one TurnQualityScore.
         seen: set[str] = set()
         for session in sessions:
             if session.session_id in seen:
-                raise RuntimeError(f"Duplicate evaluation session: {session.session_id}")
+                raise RuntimeError(
+                    f"Duplicate evaluation session: {session.session_id}"
+                )
             seen.add(session.session_id)
             if session.case_id not in self.cases:
                 raise RuntimeError(
@@ -220,8 +300,7 @@ Keep notes short and evidence-based. Return exactly one TurnQualityScore.
     @staticmethod
     def _completed_turns(rows: list[ScoredTurn]) -> set[str]:
         return {
-            DialogueEvaluator._turn_key(row.session_id, row.round_index)
-            for row in rows
+            DialogueEvaluator._turn_key(row.session_id, row.round_index) for row in rows
         }
 
     @staticmethod

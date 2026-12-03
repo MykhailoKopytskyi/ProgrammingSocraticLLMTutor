@@ -38,6 +38,7 @@ class ScoreTestDialoguesCLI:
             input_path=args.input,
             scores_path=output_dir / "turn_scores.jsonl",
             summary_path=output_dir / "summary.json",
+            workers=args.workers,
         )
         print(json.dumps(summary, indent=2))
         print(f"Saved scores under: {output_dir}")
@@ -68,6 +69,12 @@ class ScoreTestDialoguesCLI:
             "--reasoning-effort",
             choices=["minimal", "low", "medium", "high", "xhigh"],
             default="high",
+        )
+        parser.add_argument(
+            "--workers",
+            type=int,
+            default=int(os.getenv("EVAL_WORKERS", "20")),
+            help="Number of Tutor turns to score concurrently (default: 8).",
         )
         return parser.parse_args()
 

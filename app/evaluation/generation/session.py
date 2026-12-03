@@ -48,6 +48,7 @@ class EvaluationSession:
     def run(self) -> EvaluationSessionResult:
         rounds: list[EvaluationRound] = []
         current_code = self.case.buggy_code
+        current_code_passed = False
         solved = False
         termination_reason = "max_rounds"
 
@@ -97,6 +98,9 @@ class EvaluationSession:
 
             if student_turn.proposed_code.strip():
                 current_code = student_turn.proposed_code
+                current_code_passed = bool(
+                    execution_result is not None and execution_result.passed
+                )
 
             record = EvaluationRound(
                 round_index=round_index + 1,
@@ -119,7 +123,10 @@ class EvaluationSession:
                 break
 
             rounds.append(record)
-            if execution_result is not None and execution_result.passed:
+            mastery = self.tutor.mastery_state()
+            mastery_complete = mastery is None or not mastery.undemonstrated_step_ids
+
+            if current_code_passed and mastery_complete:
                 solved = True
                 termination_reason = "tests_passed"
                 break
@@ -159,6 +166,7 @@ class EvaluationSession:
             tutor_metadata=metadata,
             rounds=rounds,
         )
+
 
 class EvaluationStore:
     def __init__(self, path: str | Path):
